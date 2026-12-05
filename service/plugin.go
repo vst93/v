@@ -10,6 +10,7 @@ import (
 	plugin_genpwd "v/plugin/genpwd"
 	plugin_json2excel "v/plugin/json2excel"
 	plugin_jv "v/plugin/jv"
+	plugin_lcwpm "v/plugin/lcwpm"
 	plugin_pwd "v/plugin/pwd"
 	plugin_qr "v/plugin/qr"
 	plugin_save "v/plugin/save"
@@ -82,6 +83,7 @@ func (p Plugin) List() []PluginTemplate {
 		&(plugin_vc.Vc{}),
 		&(plugin_awake.Awake{}),
 		&(plugin_calc.Calc{}),
+		&(plugin_lcwpm.LCWPM{}),
 	}
 	for _, v := range list {
 		v.Init()

@@ -57,6 +57,59 @@ Two documented exceptions: `jv` keeps its short mode letters (`-f` `-c` `-e`
 
 ## Available Commands
 
+### lcwpm - Launch Codex with a Pi model
+
+`lcwpm` and its alias `lc` read Pi's model configuration on each invocation.
+The inline picker searches by provider, name, or model ID. Use the arrow keys
+and Enter to select a model, then choose a thinking level and press Enter to
+launch. Esc goes back from the thinking menu and closes the model picker.
+Ctrl+C exits either screen. Ctrl+P probes a selected Completions endpoint
+after confirmation. The probe sends a small Responses request that may incur
+charges.
+
+```bash
+v lc
+v lc list
+v lc doctor
+v lc --config "~/Pi profiles/models.json" list
+v lc provider/model -- resume --last
+v lc provider/model -- exec "Summarize this repository"
+```
+
+Configuration lookup checks `--config`, then `PI_CODING_AGENT_DIR/models.json`,
+then `~/.pi/agent/models.json`. Static credentials come from the adjacent
+`auth.json`, the provider's configured key, or its official environment
+variables. The embedded Pi 1.8.0 catalog supplies metadata for explicitly
+configured providers. `list` and `doctor` run offline.
+
+The picker uses the shared `~/.v_tools/settings.ini` file under `[lcwpm]`.
+`Ctrl+L` switches English and Chinese. It remembers the last launched
+`provider/model` there and highlights it on the next launch. `--lang en`
+and `--lang zh` set the saved language without opening the picker.
+
+Responses protocol, endpoint, credentials and required model fields determine
+launch eligibility. Pi reasoning metadata and differences in sampling and
+request behavior appear in `doctor` as warnings. Codex uses its configured
+reasoning effort by default. The picker offers the levels that map from
+Pi's Responses defaults or `thinkingLevelMap` to a Codex effort. Known
+models also use the bundled Codex model catalog to filter the choices.
+For a direct launch, use `v lc --thinking high provider/model`. When the
+level has no compatible mapping, Codex uses its configured effort.
+
+Launch support requires native Codex CLI 0.174.0 on Linux or macOS. The
+launcher replaces its process with Codex at the same PID and uses Codex's
+embedded server. The session runs in the existing directory with the user's
+Codex home, permissions and session history. Credential values enter Codex
+through per-process environment variables. See `v lc doctor` for model
+compatibility and the Codex executable path.
+
+Codex sub-agents start from the parent thread's effective model and
+model-provider configuration. This means a sub-agent inherits the provider
+selected by `lc`, including the injected URL, protocol and request headers.
+Codex's `agents.default_subagent_model`, an explicit `spawn_agent` model,
+or an agent role can select another model. The provider context remains the
+parent provider, so the selected model must be accepted by that endpoint.
+
 ### pwd - Print Working Directory
 
 Print the current directory path and automatically copy it to clipboard.

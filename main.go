@@ -11,20 +11,11 @@ import (
 func main() {
 	var err error
 
-	// load settings
-	setting.InitSetting()
-
 	args := os.Args[1:]
 	if len(args) == 0 {
 		args = []string{"-h"}
 	}
 	firstArg := args[0]
-	stat, _ := os.Stdin.Stat()
-	if stat.Mode()&os.ModeNamedPipe == os.ModeNamedPipe {
-		bytes, _ := io.ReadAll(os.Stdin)
-		args = append(args, "-pipe")
-		args = append(args, string(bytes))
-	}
 
 	// Command aliases come from each plugin's GetAliases().
 	plugins := service.Plugin{}
@@ -37,6 +28,15 @@ func main() {
 	}
 	if real, ok := aliases[firstArg]; ok {
 		firstArg = real
+	}
+
+	// lcwpm reads shared preferences itself and hands stdin directly to Codex.
+	if firstArg != "lcwpm" {
+		setting.InitSetting()
+		if stat, err := os.Stdin.Stat(); err == nil && stat.Mode()&os.ModeNamedPipe != 0 {
+			bytes, _ := io.ReadAll(os.Stdin)
+			args = append(args, "-pipe", string(bytes))
+		}
 	}
 
 	switch firstArg {
@@ -52,6 +52,10 @@ func main() {
 		if plugin.GetCommand() == firstArg {
 			err = plugin.Run(args[1:])
 			if err != nil {
+				if firstArg == "lcwpm" {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
 				fmt.Println(err)
 				return
 			}
