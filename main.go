@@ -6,6 +6,7 @@ import (
 	"os"
 	"v/service"
 	"v/setting"
+	updater "v/update"
 )
 
 func main() {
@@ -16,6 +17,13 @@ func main() {
 		args = []string{"-h"}
 	}
 	firstArg := args[0]
+	if firstArg == "update" {
+		if err := updater.Run(args[1:], service.VVersion); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// Command aliases come from each plugin's GetAliases().
 	plugins := service.Plugin{}

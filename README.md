@@ -34,6 +34,26 @@ make build          # or: go build -o v .
 ./v -version        # "dev" for local builds, the release tag for published ones
 ```
 
+### Update
+
+`v update` checks the latest GitHub release, downloads the package for the current
+platform, verifies its SHA256 checksum, and replaces the running binary.
+
+```bash
+v update
+```
+
+The command supports official release installs on macOS, Linux, Windows, and
+Android/Termux. Homebrew-managed installations should use Homebrew so its
+package links remain correct:
+
+```bash
+brew update && brew upgrade v
+```
+
+A local development build (`v -version` prints `dev`) cannot be updated in
+place. Install a release with the official installer instead.
+
 ## Flag Conventions
 
 The same flag means the same thing in every plugin:

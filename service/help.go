@@ -25,6 +25,13 @@ func Help() string {
 	out.WriteString(color.New(color.FgBlue).Sprint("🏠 https://github.com/vst93/v"))
 	out.WriteString("\n\n")
 
+	out.WriteString(color.New(color.FgMagenta, color.Bold).Sprint("Built-in Commands"))
+	out.WriteString("\n")
+	out.WriteString(color.New(color.FgYellow, color.Bold).Sprint("🔄 update"))
+	out.WriteString("\n")
+	out.WriteString(color.New(color.FgWhite).Sprint("  Update v to the latest release (Homebrew: use `brew upgrade v`)"))
+	out.WriteString("\n\n")
+
 	out.WriteString(color.New(color.FgMagenta, color.Bold).Sprint("Available Plugins"))
 	out.WriteString("\n")
 	out.WriteString(color.New(color.FgDarkGray).Sprint(strings.Repeat("=", 50)))
