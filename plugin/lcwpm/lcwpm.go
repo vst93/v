@@ -37,6 +37,7 @@ func (p *LCWPM) GetAuthor() string          { return p.author }
 type commandLine struct {
 	config, command, lang, thinking string
 	passthrough                     []string
+	all                             bool
 }
 
 func parseCommand(args []string) (commandLine, error) {
@@ -69,6 +70,8 @@ func parseCommand(args []string) (commandLine, error) {
 				}
 				options.thinking = args[i]
 			}
+		case arg == "-all" || arg == "--all":
+			options.all = true
 		case arg == "--config" || strings.HasPrefix(arg, "--config="):
 			_, path, attached := strings.Cut(arg, "=")
 			if !attached && i+1 < len(args) {
@@ -118,8 +121,9 @@ func (p *LCWPM) Run(args []string) error {
 			AddOption("--config PATH", lang.text("Read models.json and the adjacent auth.json", "读取 models.json 和同目录的 auth.json")).
 			AddOption("--lang en|zh", lang.text("Set and save the display language", "切换并保存显示语言")).
 			AddOption("--thinking LEVEL", lang.text("Choose a Pi thinking level for this launch", "为本次启动指定 Pi 思考深度")).
-			AddMode("list", lang.text("List model compatibility without contacting providers", "离线列出模型兼容状态")).
-			AddMode("doctor", lang.text("Show config sources, credentials status and native Codex version", "查看配置来源、凭证状态和原生 Codex 版本")).
+			AddMode("list", lang.text("Group models by launch status without contacting providers", "按可启动状态分组列出模型，不联网")).
+			AddOption("-all", lang.text("Show every model instead of five per status group", "每组显示全部模型，而不是只显示五个")).
+			AddMode("doctor", lang.text("Show what carries over: field sources, credentials, Codex version", "查看哪些配置能带过去：字段来源、凭证、Codex 版本")).
 			WithFooter(lang.text("Ctrl+L switches language. Ctrl+P probes a selected Completions model after confirmation.", "Ctrl+L 切换语言。选中 Completions 模型后按 Ctrl+P 确认探测。")).
 			Build())
 		return nil
@@ -128,13 +132,7 @@ func (p *LCWPM) Run(args []string) error {
 	if options.command == "doctor" {
 		cli, cliErr := inspectCodex()
 		if configErr == nil {
-			printConfiguration(config, true, lang)
-		}
-		if cli.path != "" {
-			fmt.Printf("%s %q\n", lang.text("Native Codex", "原生 Codex 路径"), cli.path)
-		}
-		if cli.version != "" {
-			fmt.Printf("%s %s\n", lang.text("Codex version", "Codex 版本"), cli.version)
+			printDoctor(os.Stdout, config, cli, cliErr, lang)
 		}
 		return errors.Join(configErr, cliErr)
 	}
@@ -143,7 +141,7 @@ func (p *LCWPM) Run(args []string) error {
 	}
 	sortModels(config.models)
 	if options.command == "list" {
-		printConfiguration(config, false, lang)
+		printList(os.Stdout, config.models, lang, options.all)
 		return nil
 	}
 	if options.command == "" && !interactiveTerminal() {
@@ -207,37 +205,4 @@ func (p *LCWPM) Run(args []string) error {
 		fmt.Fprintf(os.Stderr, "%s: %s\n", selected.ID, lang.diagnostic(note))
 	}
 	return replaceProcess(cli.path, plan)
-}
-
-func printConfiguration(config *configuration, doctor bool, lang language) {
-	sortModels(config.models)
-	if doctor {
-		fmt.Printf(lang.text("Pi models %q (%s, catalog %s)\nPi credentials %q\n", "Pi 模型配置 %q（%s，目录版本 %s）\nPi 凭证文件 %q\n"), config.path, config.pathSource, piVersion, config.authPath)
-	}
-	for _, note := range config.notes {
-		fmt.Fprintln(os.Stderr, note)
-	}
-	for _, m := range config.models {
-		protocol := m.API.Value
-		if protocol == "" {
-			protocol = lang.text("unknown", "未知")
-		}
-		fmt.Printf("%s\t%s\t%s\t%s\n", m.ID, m.Name.Value, protocol, m.pickerStatus(lang))
-		if doctor {
-			fmt.Printf("  api=%s baseUrl=%s name=%s reasoning=%s input=%s contextWindow=%d (%s) maxTokens=%d (%s)\n",
-				m.API.Source, m.BaseURL.Source, m.Name.Source, m.Reasoning.Source, m.Input.Source,
-				m.ContextWindow.Value, m.ContextWindow.Source, m.MaxTokens.Value, m.MaxTokens.Source)
-			fmt.Printf("  cost=%s headers=%s compat=%s authHeader=%s thinkingLevelMap=%s samplingParams=%s samplingParamsByThinkingLevel=%s promptCache=%s inputLimits=%s credential=%s\n",
-				m.Cost.Source, m.Headers.Source, m.Compat.Source, m.AuthHeader.Source, m.ThinkingLevelMap.Source,
-				m.SamplingParams.Source, m.SamplingByLevel.Source, m.PromptCache.Source, m.InputLimits.Source, m.auth.label)
-			if len(m.warnings) > 0 {
-				for _, warning := range m.warnings {
-					fmt.Println("  " + lang.diagnostic(warning))
-				}
-			}
-		}
-	}
-	if len(config.models) == 0 {
-		fmt.Println(lang.text("No models declared.", "没有已声明的模型。"))
-	}
 }

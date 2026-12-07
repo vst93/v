@@ -102,10 +102,62 @@ then `~/.pi/agent/models.json`. Static credentials come from the adjacent
 variables. The embedded Pi 1.8.0 catalog supplies metadata for explicitly
 configured providers. `list` and `doctor` run offline.
 
+`list` groups models by launch status instead of repeating the status on every
+row. Each group shows the first five models and points at `-all` for the rest:
+
+```text
+$ v lc list
+Responses — launches directly (61)
+  agentrouter/gpt-6-astra        GPT-6 Astra
+  magpie-lan/auto-gpt-6-2-astra  Auto GPT-6.2 Astra
+  … 56 more · v lc list -all
+
+Completions — Ctrl+P probes Responses first (426)
+  deepseek/deepseek-flash         DeepSeek V4.1 Flash
+  … 421 more · v lc list -all
+
+Not launchable — disabled — protocol unsupported by Codex (47)
+  opencode/claude-fable-5  Claude Fable 5
+  … 42 more · v lc list -all
+```
+
+`doctor` adds the part the picker cannot show: which fields come from your
+`models.json` and which are filled in from Pi's catalog. `E` is explicit, `I`
+is inherited from the provider block, `B` is built-in catalog metadata, and `·`
+is a default or an unresolved field. Models that resolve the same way share one
+record, so the section stays short even with hundreds of models:
+
+```text
+$ v lc doctor
+Pi models "~/.pi/agent/models.json" (default, catalog 1.8.0)
+Pi credentials "~/.pi/agent/auth.json"
+Native Codex "/usr/lib/openai-codex/bin/codex"
+Codex version 0.174.0
+Responses — launches directly (1)
+  example/gpt-responses  GPT Responses
+
+Completions — Ctrl+P probes Responses first (1)
+  example/qwen-local  Qwen Local
+
+E explicit · I inherited · B built-in · · default or unresolved
+1 of 2 models declare their own fields; the rest use built-in Pi metadata.
+1 models need no detail; the grouped list above is their whole record.
+
+example/gpt-responses  compatible (static)
+  api=E baseUrl=E name=E reasoning=E contextWindow=E maxTokens=E
+  credential models.json
+  Codex controls the output token limit
+```
+
+Both modes size their columns to the terminal, fall back to 80 columns when
+output is piped, and truncate long names with `…` instead of wrapping.
+
 The picker uses the shared `~/.v_tools/settings.ini` file under `[lcwpm]`.
 `Ctrl+L` switches English and Chinese. It remembers the last launched
 `provider/model` there and highlights it on the next launch. `--lang en`
-and `--lang zh` set the saved language without opening the picker.
+and `--lang zh` set the saved language without opening the picker. The saved
+language alone decides the output language of `list`, `doctor` and the picker;
+`LANG` and `LC_ALL` are ignored, and no saved value means English.
 
 Responses protocol, endpoint, credentials and required model fields determine
 launch eligibility. Pi reasoning metadata and differences in sampling and
