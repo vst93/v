@@ -1,11 +1,16 @@
 package plugin_gcm
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // TestActionMenuCopy verifies that choosing "1" (or empty = default)
@@ -140,7 +145,8 @@ func TestCondenseDiffLarge(t *testing.T) {
 	}
 }
 
-// TestCondenseDiffManyFiles keeps headers only when budget is tiny.
+// TestCondenseDiffManyFiles keeps real changed lines when the per-file
+// budget is too small for a proportional share.
 func TestCondenseDiffManyFiles(t *testing.T) {
 	var diff strings.Builder
 	for i := 0; i < 100; i++ {
@@ -149,9 +155,202 @@ func TestCondenseDiffManyFiles(t *testing.T) {
 	}
 
 	got := condenseDiff(diff.String(), 500)
-	// At least some file headers survive.
-	if !strings.Contains(got, "diff --git a/file0.go") {
-		t.Errorf("condensed diff lost file0 header")
+	// The change content must survive, not just headers.
+	if !strings.Contains(got, "+new") {
+		t.Errorf("condensed diff dropped every changed line: %s", got)
+	}
+	if !strings.Contains(got, "files changed") {
+		t.Errorf("condensed diff should carry a stat summary")
+	}
+	if len(got) > 600 {
+		t.Errorf("condensed diff too large: %d chars", len(got))
+	}
+}
+
+// TestEstimateTokensCoversASCIIAndCJK guards the char-to-token heuristic.
+func TestEstimateTokensCoversASCIIAndCJK(t *testing.T) {
+	// ~3.5 ASCII chars per token.
+	if got := estimateTokens(strings.Repeat("a", 350)); got < 95 || got > 110 {
+		t.Errorf("estimateTokens(350 ascii) = %d, want ~100", got)
+	}
+	// CJK is charged more per rune.
+	if got := estimateTokens(strings.Repeat("中", 100)); got < 140 {
+		t.Errorf("estimateTokens(100 CJK) = %d, want >= 140", got)
+	}
+	if got := estimateTokens(""); got > 1 {
+		t.Errorf("estimateTokens(empty) = %d, want <= 1", got)
+	}
+}
+
+// TestFitDiffRespectsTokenBudget keeps the payload inside the budget even
+// when the content mix (CJK, many files) makes the char estimate optimistic.
+func TestFitDiffRespectsTokenBudget(t *testing.T) {
+	big := strings.Repeat("中的文改\n", 20000)
+	got := fitDiff(big, 3000)
+	if est := estimateTokens(got); est > 3000 {
+		t.Errorf("fitDiff produced %d tokens for a 3000 token budget", est)
+	}
+	small := "diff --git a/x b/x\n+one\n"
+	if fitDiff(small, 3000) != small {
+		t.Errorf("fitDiff altered a diff that already fits")
+	}
+}
+
+// TestTruncateDiffKeepsRunesAndLines ensures the cut never splits a UTF-8
+// rune or leaves half a line behind.
+func TestTruncateDiffKeepsRunesAndLines(t *testing.T) {
+	line := "中文内容一二三四五六七八九十\n"
+	got := truncateDiff(strings.Repeat(line, 50), 100)
+	body := strings.Split(got, "[diff truncated")[0]
+	if !strings.HasPrefix(got, body) {
+		t.Fatalf("unexpected truncation output: %q", got)
+	}
+	if !strings.HasSuffix(body, "\n") {
+		t.Errorf("truncation did not land on a line boundary: %q", body)
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("truncation split a UTF-8 rune: %q", got)
+	}
+	if len(body) > 100 {
+		t.Errorf("truncated body is %d chars, want <= 100", len(body))
+	}
+}
+
+// TestShrinkBudgetsShrinksInputThenGrowsOutput pins the truncation retry
+// strategy: a bigger output reservation is useless while the diff still
+// hogs the context window.
+func TestShrinkBudgetsShrinksInputThenGrowsOutput(t *testing.T) {
+	in, out := shrinkBudgets(12000, 800)
+	if in >= 12000 || out != 800 {
+		t.Errorf("shrinkBudgets(12000, 800) = (%d, %d), want input shrunk only", in, out)
+	}
+	in, out = shrinkBudgets(minInputTokens, 800)
+	if in != minInputTokens || out <= 800 {
+		t.Errorf("shrinkBudgets at the floor = (%d, %d), want output grown", in, out)
+	}
+}
+
+// TestFitRequestKeepsPromptInBudget checks the whole prompt - stat, wrapper
+// text and diff - against the input budget, not just the diff.
+func TestFitRequestKeepsPromptInBudget(t *testing.T) {
+	var stat strings.Builder
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&stat, " f%03d.go | 120 +++++++++++---------------------------\n", i)
+	}
+	req := genRequest{diff: bigDiff(400), stat: stat.String(), inputTokens: 4000}
+
+	for _, budget := range []int{4000, 2000} {
+		s, d := fitRequest(req, budget)
+		if est := estimateTokens(buildUserPrompt(s, d)); est > budget {
+			t.Errorf("prompt for a %d token budget came out at %d tokens", budget, est)
+		}
+		if strings.TrimSpace(d) == "" {
+			t.Errorf("budget %d left no diff at all", budget)
+		}
+	}
+}
+
+// bigDiff builds a diff with files files, each with a few changed lines.
+func bigDiff(files int) string {
+	var b strings.Builder
+	for i := 0; i < files; i++ {
+		fmt.Fprintf(&b, "diff --git a/f%03d.go b/f%03d.go\n", i, i)
+		b.WriteString("@@ -1,20 +1,20 @@\n")
+		for j := 0; j < 20; j++ {
+			fmt.Fprintf(&b, "-old line %d in file %d with padding text\n+new line %d in file %d with padding text\n", j, i, j, i)
+		}
+	}
+	return b.String()
+}
+
+// TestGenerateRetriesTruncationWithSmallerDiff reproduces the reported bug:
+// finish_reason "length" with empty content must be retried (not reported as
+// a hard failure) and the retry must send a smaller diff.
+func TestGenerateRetriesTruncationWithSmallerDiff(t *testing.T) {
+	old := retryDelay
+	retryDelay = 0
+	defer func() { retryDelay = old }()
+
+	var sizes []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		body, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Errorf("server could not decode request: %v", err)
+		}
+		sizes = append(sizes, len(req.Messages[len(req.Messages)-1].Content))
+		if len(sizes) == 1 {
+			fmt.Fprint(w, `{"choices":[{"message":{"content":""},"finish_reason":"length"}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"feat: ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+
+	msg, err := generateWithRetry(genRequest{
+		baseURL: srv.URL, apiKey: "k", model: "m",
+		diff: bigDiff(400), inputTokens: 12000, outputTokens: 800,
+	})
+	if err != nil {
+		t.Fatalf("generateWithRetry returned error: %v", err)
+	}
+	if msg != "feat: ok" {
+		t.Errorf("msg = %q, want %q", msg, "feat: ok")
+	}
+	if len(sizes) != 2 {
+		t.Fatalf("expected 2 attempts, got %d", len(sizes))
+	}
+	if sizes[1] >= sizes[0] {
+		t.Errorf("retry sent %d chars, not smaller than the first attempt's %d", sizes[1], sizes[0])
+	}
+}
+
+// TestGenerateReturnsPartialOnPersistentTruncation keeps whatever the model
+// did emit when it keeps hitting the limit, instead of failing the run.
+func TestGenerateReturnsPartialOnPersistentTruncation(t *testing.T) {
+	old := retryDelay
+	retryDelay = 0
+	defer func() { retryDelay = old }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"feat: half a mes"},"finish_reason":"length"}]}`)
+	}))
+	defer srv.Close()
+
+	msg, err := generateWithRetry(genRequest{
+		baseURL: srv.URL, apiKey: "k", model: "m",
+		diff: bigDiff(5), inputTokens: 4000, outputTokens: 800,
+	})
+	if err != nil {
+		t.Fatalf("persistent truncation should return the partial message, got error: %v", err)
+	}
+	if msg != "feat: half a mes" {
+		t.Errorf("msg = %q, want the partial content", msg)
+	}
+}
+
+// TestGenerateContentFilterIsFatal makes sure a filtered reply is not retried.
+func TestGenerateContentFilterIsFatal(t *testing.T) {
+	old := retryDelay
+	retryDelay = 0
+	defer func() { retryDelay = old }()
+
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		fmt.Fprint(w, `{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}]}`)
+	}))
+	defer srv.Close()
+
+	_, err := generateWithRetry(genRequest{
+		baseURL: srv.URL, apiKey: "k", model: "m",
+		diff: bigDiff(2), inputTokens: 4000, outputTokens: 800,
+	})
+	if !errors.Is(err, errContentFiltered) {
+		t.Fatalf("err = %v, want errContentFiltered", err)
+	}
+	if calls != 1 {
+		t.Errorf("content_filter was retried %d times, want 1 attempt", calls)
 	}
 }
 

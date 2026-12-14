@@ -50,6 +50,8 @@ $ git diff --cached | v gencm
 | `-C <path>` | Run as if git was started in `<path>` (default: current directory) |
 | `<path>` | Shorthand: a bare directory path is treated as `-C <path>` |
 | `-lang` | Commit message language: `en`, `zh`, or custom text (default: `en`) |
+| `-maxdiff <n>` | Diff budget sent to the model, in estimated tokens (default: 12000) |
+| `-maxtok <n>` | Output tokens reserved for the commit message (default: 800) |
 | `-en` | Generate in English (one-shot, does not change saved config) |
 | `-zh` | Generate in Chinese (one-shot, does not change saved config) |
 | `-pipe` | Read diff from stdin/pipe instead of running git (auto-detected) |
@@ -69,13 +71,42 @@ lang = en
 ```
 
 `base_url` and `model` are optional and default to the values above. Any
-OpenAI-compatible endpoint works. Diffs longer than 50000 characters are
-condensed per-file before the API call to stay within the model's token
-limit. Large changesets preserve file-level structure: every file's
-header and hunk headers survive, only verbose content within each file
-is trimmed. A `git diff --stat` summary is always included so the model
-sees the full scope even when the diff is condensed. Transient API
-failures (empty response, timeout, 5xx) are retried automatically.
+OpenAI-compatible endpoint works.
+
+### Large changesets and token budgets
+
+Input and output are budgeted in tokens instead of trusting the provider to
+truncate gracefully:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `max_input_tokens` | `12000` | Budget for the whole prompt (stat + diff) |
+| `max_output_tokens` | `800` | Reservation for the commit message |
+
+Condensing runs from least to most destructive:
+
+1. **Skip noise files** - `go.sum`, lock files, `*.min.js`, sourcemaps,
+   `vendor/`, `node_modules/`, `dist/`. If the exclusions leave nothing (a
+   `go.sum`-only commit, say), the unfiltered diff is used instead.
+2. **Drop extra context lines** - an over-budget diff is re-fetched with
+   `git diff -U1`, which usually saves 30-40%.
+3. **Condense per file** - each hunk keeps 4 added and 4 deleted lines plus a
+   `... [more changes trimmed]` marker.
+4. **Too many files** - the payload switches to totals plus the most-changed
+   files, instead of one header line per file (which shows the model no actual
+   changes).
+5. **Cap the stat** - it gets about a sixth of the input budget, so thousands
+   of file names cannot crowd out the changes themselves.
+
+`finish_reason: length` is no longer a hard failure: the request is retried up
+to twice with a smaller diff (and a doubled output budget once the diff is at
+its floor). If the model still only manages half a sentence, the partial
+message is printed with a warning instead of being discarded.
+
+Every cut lands on a line boundary and never splits a UTF-8 character.
+
+Transient failures (empty response, timeout, 5xx) are retried automatically;
+`401/403` and `content_filter` are treated as fatal and returned immediately.
 
 **Commit message language** - `lang` controls the output language:
 

@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/atotto/clipboard"
 	"github.com/gookit/color"
@@ -17,13 +21,60 @@ import (
 	"v/setting"
 )
 
-// maxDiffChars caps the diff sent to the model so a large changeset
-// cannot overflow the provider's token limit.
-const maxDiffChars = 50000
+// The plugin talks to arbitrary OpenAI-compatible endpoints whose context
+// windows range from 8k to 128k tokens, so both sides of the request are
+// budgeted explicitly instead of trusting the provider to truncate sanely.
+const (
+	// defaultMaxInputTokens caps the diff sent to the model, in tokens.
+	defaultMaxInputTokens = 12000
+	// defaultMaxOutputTokens is the budget reserved for the commit message.
+	// It is far more than the 1-3 lines actually needed on purpose: reasoning
+	// models spend part of it on invisible tokens before emitting content, and
+	// a tight budget ends as finish_reason "length" with empty content.
+	defaultMaxOutputTokens = 800
+	// minInputTokens is the floor a diff is shrunk to after a truncation
+	// error. Below this the diff no longer carries a usable signal.
+	minInputTokens = 2000
+	// minFileBudget is the smallest per-file share worth trimming to; below it
+	// the diff switches to a stat-plus-important-files layout.
+	minFileBudget = 200
+	// keepLinesPerHunk is how many added (and, separately, deleted) lines each
+	// hunk keeps once a file is trimmed.
+	keepLinesPerHunk = 4
+	// promptOverheadTokens covers the system prompt plus the wrapper text that
+	// buildUserPrompt adds around the stat and the diff.
+	promptOverheadTokens = 200
+)
 
-// maxRetries is the number of times to retry on transient failures
-// (empty response, network timeout, 5xx).
+// maxRetries is the number of extra attempts after the first one
+// (network errors, empty responses, truncated responses).
 const maxRetries = 2
+
+// retryDelay is the pause between attempts; tests set it to 0.
+var retryDelay = time.Second
+
+// errTruncated marks a response the model could not finish within its output
+// budget, usually because the input diff ate most of the context window.
+var errTruncated = errors.New("response truncated by token limit (finish_reason: length)")
+
+// errContentFiltered marks a reply blocked by the provider's safety filter.
+var errContentFiltered = errors.New("content filtered by provider (finish_reason: content_filter)")
+
+// noisePathspecs filters out lock files and generated bundles: on large
+// changesets they dominate the token count while carrying no signal about
+// what the commit actually does.
+var noisePathspecs = []string{
+	":(exclude)go.sum",
+	":(exclude)**/*.lock",
+	":(exclude)**/*lock.json",
+	":(exclude)**/*lock.yaml",
+	":(exclude)**/*.min.js",
+	":(exclude)**/*.min.css",
+	":(exclude)**/*.map",
+	":(exclude)**/vendor/**",
+	":(exclude)**/node_modules/**",
+	":(exclude)**/dist/**",
+}
 
 const defaultBaseURL = "https://api.openai.com/v1"
 const defaultModel = "gpt-4o-mini"
@@ -62,16 +113,18 @@ func (g *Gcm) Init() error {
 	g.description = "Generate commit message from staged changes using AI"
 	g.command = "gencm"
 	g.args = map[string]string{
-		"-add":  "Stage all changes (git add .) before generating",
-		"-u":    "Use unstaged changes (git diff) instead of staged",
-		"-a":    "Use all changes vs HEAD (git diff HEAD)",
-		"-C":    "Run as if git was started in <path> (default: current directory)",
-		"-lang": "Commit message language: en, zh, or custom text",
-		"-en":   "Generate in English (one-shot, does not change saved config)",
-		"-zh":   "Generate in Chinese (one-shot, does not change saved config)",
-		"-pipe": "Read diff from stdin/pipe instead of running git (auto-detected)",
-		"-copy": "Copy the generated message to clipboard",
-		"-h":    "Show help",
+		"-add":     "Stage all changes (git add .) before generating",
+		"-u":       "Use unstaged changes (git diff) instead of staged",
+		"-a":       "Use all changes vs HEAD (git diff HEAD)",
+		"-C":       "Run as if git was started in <path> (default: current directory)",
+		"-lang":    "Commit message language: en, zh, or custom text",
+		"-maxdiff": "Max diff size sent to the model, in estimated tokens",
+		"-maxtok":  "Max output tokens reserved for the commit message",
+		"-en":      "Generate in English (one-shot, does not change saved config)",
+		"-zh":      "Generate in Chinese (one-shot, does not change saved config)",
+		"-pipe":    "Read diff from stdin/pipe instead of running git (auto-detected)",
+		"-copy":    "Copy the generated message to clipboard",
+		"-h":       "Show help",
 	}
 	g.author = "vst"
 	return nil
@@ -96,6 +149,8 @@ func (g *Gcm) Run(args []string) error {
 		hasPipe  bool
 		dir      string
 		langFlag string
+		diffFlag int // -maxdiff, in tokens
+		outFlag  int // -maxtok, in tokens
 	)
 
 	// Parse args
@@ -117,6 +172,16 @@ func (g *Gcm) Run(args []string) error {
 			if i+1 < len(args) {
 				pipeData = args[i+1]
 				hasPipe = true
+				i++
+			}
+		case "-maxdiff":
+			if i+1 < len(args) {
+				diffFlag = positiveInt(args[i+1], diffFlag)
+				i++
+			}
+		case "-maxtok":
+			if i+1 < len(args) {
+				outFlag = positiveInt(args[i+1], outFlag)
 				i++
 			}
 		case "-h", "-help", "--help":
@@ -192,9 +257,20 @@ func (g *Gcm) Run(args []string) error {
 			}
 			fmt.Println("📦 Staged all changes (git add .)")
 		}
-		out, err := runGitDiff(dir, source)
+		out, err := runGitDiff(dir, source, diffOptions{excludes: noisePathspecs})
+		if err != nil {
+			// Exclude-only pathspecs need git >= 1.9; fall back for old clients.
+			out, err = runGitDiff(dir, source, diffOptions{})
+		}
 		if err != nil {
 			return err
+		}
+		if strings.TrimSpace(out) == "" {
+			// The exclusions can hide the only changes (a go.sum-only bump,
+			// for example). Retry unfiltered before claiming there is nothing.
+			if full, ferr := runGitDiff(dir, source, diffOptions{}); ferr == nil {
+				out = full
+			}
 		}
 		diff = out
 		stat, _ = runGitDiffStat(dir, source)
@@ -219,12 +295,39 @@ func (g *Gcm) Run(args []string) error {
 		model = defaultModel
 	}
 
-	// For large diffs, keep file-level structure instead of a flat cut.
-	diff = condenseDiff(diff, maxDiffChars)
+	inputTokens := diffFlag
+	if inputTokens <= 0 {
+		inputTokens = iniInt("gcm.max_input_tokens", defaultMaxInputTokens)
+	}
+	outputTokens := outFlag
+	if outputTokens <= 0 {
+		outputTokens = iniInt("gcm.max_output_tokens", defaultMaxOutputTokens)
+	}
+
+	// -U1 keeps one context line per hunk. It shaves 30-40% off a typical diff
+	// with no loss of signal, so it runs before the more destructive per-file
+	// condensing. Only possible when we own the git invocation (not on a pipe).
+	if !hasPipe && estimateTokens(diff) > inputTokens {
+		if tighter, terr := runGitDiff(dir, source, diffOptions{excludes: noisePathspecs, context: 1}); terr == nil && len(tighter) < len(diff) {
+			diff = tighter
+		}
+	}
+	if estimateTokens(diff) > inputTokens {
+		fmt.Printf("📦 Large change set (%d chars ≈ %d tokens); condensing to ~%d tokens.\n", len(diff), estimateTokens(diff), inputTokens)
+	}
 
 	fmt.Printf("📦 Generating commit message (%s)...\n\n", model)
 
-	message, err := generateWithRetry(baseURL, apiKey, model, lang, stat, diff)
+	message, err := generateWithRetry(genRequest{
+		baseURL:      baseURL,
+		apiKey:       apiKey,
+		model:        model,
+		lang:         lang,
+		stat:         stat,
+		diff:         diff,
+		inputTokens:  inputTokens,
+		outputTokens: outputTokens,
+	})
 	if err != nil {
 		return err
 	}
@@ -358,6 +461,20 @@ func checkGitRepo(dir string) error {
 	return cmd.Run()
 }
 
+// positiveInt parses a positive integer argument, returning def on garbage.
+func positiveInt(raw string, def int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
+// iniInt reads a positive integer from settings, falling back to def.
+func iniInt(key string, def int) int {
+	return positiveInt(ini.Default().String(key, ""), def)
+}
+
 // expandHome replaces a leading ~ with the user's home directory.
 func expandHome(path string) string {
 	if !strings.HasPrefix(path, "~") {
@@ -375,17 +492,39 @@ func notGitRepoMessage() string {
 	return "📦 Not a git repository. Run `git init` or navigate to a git project first.\n"
 }
 
-// runGitDiff shells out to git for the requested change source.
-func runGitDiff(dir, source string) (string, error) {
-	var gitArgs []string
+// diffOptions controls how a raw diff is collected.
+type diffOptions struct {
+	excludes []string // pathspec exclusions (lock files, bundles, ...)
+	context  int      // unified context lines; 0 keeps git's default (3)
+}
+
+// diffArgs builds the git argv for a change source.
+func diffArgs(source string, o diffOptions, stat bool) []string {
+	var args []string
 	switch source {
 	case sourceUnstaged:
-		gitArgs = []string{"diff"}
+		args = []string{"diff"}
 	case sourceAll:
-		gitArgs = []string{"diff", "HEAD"}
+		args = []string{"diff", "HEAD"}
 	default:
-		gitArgs = []string{"diff", "--cached"}
+		args = []string{"diff", "--cached"}
 	}
+	if stat {
+		return append(args, "--stat")
+	}
+	if o.context > 0 {
+		args = append(args, fmt.Sprintf("-U%d", o.context))
+	}
+	if len(o.excludes) > 0 {
+		args = append(args, "--")
+		args = append(args, o.excludes...)
+	}
+	return args
+}
+
+// runGitDiff shells out to git for the requested change source.
+func runGitDiff(dir, source string, o diffOptions) (string, error) {
+	gitArgs := diffArgs(source, o, false)
 	if dir != "" {
 		gitArgs = append([]string{"-C", dir}, gitArgs...)
 	}
@@ -407,15 +546,7 @@ func runGitDiff(dir, source string) (string, error) {
 // runGitDiffStat returns a compact file-level summary (git diff --stat).
 // Failures are non-fatal; an empty string is returned.
 func runGitDiffStat(dir, source string) (string, error) {
-	var gitArgs []string
-	switch source {
-	case sourceUnstaged:
-		gitArgs = []string{"diff", "--stat"}
-	case sourceAll:
-		gitArgs = []string{"diff", "HEAD", "--stat"}
-	default:
-		gitArgs = []string{"diff", "--cached", "--stat"}
-	}
+	gitArgs := diffArgs(source, diffOptions{}, true)
 	if dir != "" {
 		gitArgs = append([]string{"-C", dir}, gitArgs...)
 	}
@@ -450,10 +581,11 @@ func runGitAddAll(dir string) error {
 
 // condenseDiff reduces a large diff to fit within maxChars while keeping
 // file-level structure. Each file gets a proportional share of the budget;
-// oversized files are reduced to headers + a few changed lines per hunk.
-// For extremely large diffs, it falls back to file headers only.
+// oversized files keep their headers plus a few changed lines per hunk.
+// When there are too many files for a per-file share to mean anything, it
+// switches to a full stat plus the most-changed files (see condenseByImportance).
 func condenseDiff(diff string, maxChars int) string {
-	if len(diff) <= maxChars {
+	if maxChars <= 0 || len(diff) <= maxChars {
 		return diff
 	}
 
@@ -462,27 +594,70 @@ func condenseDiff(diff string, maxChars int) string {
 		return truncateDiff(diff, maxChars)
 	}
 
-	// Give each file a proportional budget.
+	// Give each file a proportional budget. Too many files means a budget so
+	// small that headers alone would eat it without saying what changed.
 	budget := maxChars / len(files)
+	if budget < minFileBudget {
+		return condenseByImportance(files, maxChars)
+	}
 
 	var result strings.Builder
 	for _, f := range files {
 		if len(f) <= budget {
 			result.WriteString(f)
-		} else if budget >= 200 {
-			result.WriteString(trimFileDiff(f, budget))
 		} else {
-			// Too many files: keep headers + hunk headers only.
-			result.WriteString(keepHeadersOnly(f))
+			result.WriteString(trimFileDiff(f, budget))
 		}
 		result.WriteString("\n")
 	}
 
-	if result.Len() > maxChars {
-		// Last resort: flat truncation.
-		return truncateDiff(result.String(), maxChars)
+	return truncateDiff(result.String(), maxChars)
+}
+
+// condenseByImportance handles changesets with more files than a proportional
+// budget can serve. The complete stat is sent first so the model still sees
+// the full scope, then the remaining budget goes to the files that changed
+// most - far more informative than one header line per file.
+func condenseByImportance(files []string, maxChars int) string {
+	var b strings.Builder
+	b.WriteString("[large change set: totals first, then the diffs of the most-changed files; ")
+	b.WriteString("the full file list is in the stat above]\n")
+
+	var add, del int
+	for _, f := range files {
+		a, d := countChanges(f)
+		add += a
+		del += d
 	}
-	return result.String()
+	b.WriteString(fmt.Sprintf(" %d files changed, %d insertions(+), %d deletions(-)\n\n", len(files), add, del))
+	if b.Len() >= maxChars {
+		return truncateDiff(b.String(), maxChars)
+	}
+
+	order := make([]int, len(files))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(x, y int) bool {
+		return changedLines(files[order[x]]) > changedLines(files[order[y]])
+	})
+
+	for _, idx := range order {
+		remaining := maxChars - b.Len()
+		if remaining < minFileBudget {
+			break
+		}
+		f := files[idx]
+		if len(f) > remaining {
+			f = trimFileDiff(f, remaining)
+		}
+		b.WriteString(f)
+		if !strings.HasSuffix(f, "\n") {
+			b.WriteString("\n")
+		}
+	}
+
+	return truncateDiff(b.String(), maxChars)
 }
 
 // splitDiffFiles splits a unified diff into per-file sections.
@@ -512,57 +687,68 @@ func splitDiffFiles(diff string) []string {
 }
 
 // trimFileDiff keeps the file header and hunk headers, plus the first few
-// changed lines (+/-) per hunk, trimming the rest to fit the budget.
+// changed lines (+/-) per hunk, trimming the rest to fit the budget. Adds and
+// deletions are capped separately: a rewritten file puts every '-' line
+// before its '+' lines, so a single shared cap would show only the deletions
+// and hide what the new code actually is.
 func trimFileDiff(fileDiff string, budget int) string {
 	lines := strings.Split(fileDiff, "\n")
 	var result strings.Builder
-	var changed int
+	var adds, dels int
+	trimmed := false
 
 	for _, line := range lines {
 		// Always keep structural headers.
-		if strings.HasPrefix(line, "diff --git ") ||
-			strings.HasPrefix(line, "index ") ||
-			strings.HasPrefix(line, "--- ") ||
-			strings.HasPrefix(line, "+++ ") ||
-			strings.HasPrefix(line, "@@ ") {
+		if isDiffHeader(line) {
+			flushTrimMarker(&result, &trimmed)
 			result.WriteString(line)
 			result.WriteString("\n")
-			changed = 0
+			adds, dels = 0, 0
 			continue
 		}
 
-		// Keep changed lines (+ and -), limit per hunk.
-		if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") {
-			changed++
-			if changed <= 5 {
-				result.WriteString(line)
-				result.WriteString("\n")
-			} else if changed == 6 {
-				result.WriteString("... [more changes trimmed]\n")
-			}
+		keep := false
+		switch {
+		case strings.HasPrefix(line, "+"):
+			adds++
+			keep = adds <= keepLinesPerHunk
+		case strings.HasPrefix(line, "-"):
+			dels++
+			keep = dels <= keepLinesPerHunk
+		}
+
+		if keep {
+			result.WriteString(line)
+			result.WriteString("\n")
+		} else if adds > keepLinesPerHunk || dels > keepLinesPerHunk {
+			trimmed = true
 		}
 
 		if result.Len() >= budget {
 			break
 		}
 	}
+	flushTrimMarker(&result, &trimmed)
 
 	return result.String()
 }
 
-// keepHeadersOnly extracts just the file header and hunk headers,
-// discarding all content. Used when there are too many files.
-func keepHeadersOnly(fileDiff string) string {
-	lines := strings.Split(fileDiff, "\n")
-	var result strings.Builder
-	for _, line := range lines {
-		if strings.HasPrefix(line, "diff --git ") ||
-			strings.HasPrefix(line, "@@ ") {
-			result.WriteString(line)
-			result.WriteString("\n")
-		}
+// isDiffHeader reports whether a line is structural (file or hunk header).
+func isDiffHeader(line string) bool {
+	return strings.HasPrefix(line, "diff --git ") ||
+		strings.HasPrefix(line, "index ") ||
+		strings.HasPrefix(line, "--- ") ||
+		strings.HasPrefix(line, "+++ ") ||
+		strings.HasPrefix(line, "@@ ")
+}
+
+// flushTrimMarker writes the trim marker once per hunk, at its end, so the kept
+// lines read as a contiguous snippet.
+func flushTrimMarker(b *strings.Builder, trimmed *bool) {
+	if *trimmed {
+		b.WriteString("... [more changes trimmed]\n")
+		*trimmed = false
 	}
-	return result.String()
 }
 
 // diffFileSummary builds a compact --stat-like summary from a raw diff
@@ -617,17 +803,102 @@ func countChanges(fileDiff string) (int, int) {
 	return add, del
 }
 
-// truncateDiff keeps the payload under maxChars, appending a note when cut.
-func truncateDiff(diff string, maxChars int) string {
-	if len(diff) <= maxChars {
+// changedLines returns the total number of added+deleted lines.
+func changedLines(fileDiff string) int {
+	add, del := countChanges(fileDiff)
+	return add + del
+}
+
+// estimateTokens approximates the tokenizer cost of s. Diffs are mostly ASCII
+// (roughly 3.5 chars/token); anything above ASCII is charged 1.5 tokens per
+// rune so CJK text (about 1-1.5 tokens per character) stays covered.
+func estimateTokens(s string) int {
+	var ascii, wide int
+	for _, r := range s {
+		if r < 0x80 {
+			ascii++
+		} else {
+			wide++
+		}
+	}
+	return ascii*2/7 + wide*3/2 + 1
+}
+
+// fitDiff condenses diff until its estimated token count fits budgetTokens.
+// Characters and tokens do not convert at a fixed rate (code versus CJK text),
+// so the character budget is bisected instead of guessed: the largest char
+// budget whose condensed output still fits the token budget wins, which keeps
+// the payload as informative as the budget allows.
+func fitDiff(diff string, budgetTokens int) string {
+	if budgetTokens <= 0 {
+		budgetTokens = defaultMaxInputTokens
+	}
+	if estimateTokens(diff) <= budgetTokens {
 		return diff
 	}
+
+	lo, hi := 1, budgetTokens*7/2
+	if hi > len(diff) {
+		hi = len(diff)
+	}
+
+	best := ""
+	for i := 0; i < 12 && lo <= hi; i++ {
+		mid := (lo + hi) / 2
+		out := condenseDiff(diff, mid)
+		if estimateTokens(out) <= budgetTokens {
+			best = out
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best == "" {
+		return condenseDiff(diff, minFileBudget*2)
+	}
+	return best
+}
+
+// truncateDiff keeps the payload under maxChars, appending a note when cut.
+// The cut lands on a line boundary and never splits a UTF-8 rune.
+func truncateDiff(diff string, maxChars int) string {
+	return truncateText(diff, maxChars, "diff")
+}
+
+// truncateText is truncateDiff with a caller-supplied label for the note.
+func truncateText(text string, maxChars int, what string) string {
+	if maxChars <= 0 || len(text) <= maxChars {
+		return text
+	}
+	cut := maxChars
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	if i := strings.LastIndexByte(text[:cut], '\n'); i > 0 {
+		cut = i + 1
+	}
 	var b strings.Builder
-	b.WriteString(diff[:maxChars])
-	b.WriteString("\n\n[diff truncated: showing the first ")
-	b.WriteString(fmt.Sprintf("%d of %d", maxChars, len(diff)))
-	b.WriteString(" characters]")
+	b.WriteString(text[:cut])
+	b.WriteString("[")
+	b.WriteString(what)
+	b.WriteString(" truncated: showing the first ")
+	b.WriteString(fmt.Sprintf("%d of %d", cut, len(text)))
+	b.WriteString(" characters]\n")
 	return b.String()
+}
+
+// fitStat caps the file-level overview at about a sixth of the input budget.
+// A changeset with thousands of files produces a stat that could otherwise
+// crowd out the changes themselves.
+func fitStat(stat string, budgetTokens int) string {
+	if budgetTokens <= 0 {
+		budgetTokens = defaultMaxInputTokens
+	}
+	limit := budgetTokens * 7 / 2 / 6
+	if limit < 400 {
+		limit = 400
+	}
+	return truncateText(stat, limit, "stat")
 }
 
 type chatMessage struct {
@@ -684,41 +955,126 @@ func buildUserPrompt(stat, diff string) string {
 	return b.String()
 }
 
-// generateWithRetry calls the API up to maxRetries times. It retries on
-// empty responses, transient network errors, and 5xx responses.
-func generateWithRetry(baseURL, apiKey, model, lang, stat, diff string) (string, error) {
-	userMsg := buildUserPrompt(stat, diff)
-	sysPrompt := buildSystemPrompt(lang)
-	var lastErr error
+// genRequest carries everything one generation run needs.
+type genRequest struct {
+	baseURL      string
+	apiKey       string
+	model        string
+	lang         string
+	stat         string
+	diff         string
+	inputTokens  int
+	outputTokens int
+}
 
-	for attempt := 1; attempt <= maxRetries; attempt++ {
+// generateWithRetry calls the API up to maxRetries+1 times. Transient
+// failures are retried as-is, but a truncated response is retried with a
+// smaller diff and a larger output budget: resending the same oversized
+// payload reproduces the same truncation.
+func generateWithRetry(req genRequest) (string, error) {
+	sysPrompt := buildSystemPrompt(req.lang)
+
+	budget := req.inputTokens
+	if budget <= 0 {
+		budget = defaultMaxInputTokens
+	}
+	outTokens := req.outputTokens
+	if outTokens <= 0 {
+		outTokens = defaultMaxOutputTokens
+	}
+
+	var (
+		lastErr     error
+		bestPartial string
+	)
+
+	for attempt := 1; attempt <= maxRetries+1; attempt++ {
 		if attempt > 1 {
-			fmt.Printf("⏳ Retry %d/%d...\n", attempt-1, maxRetries-1)
-			time.Sleep(1 * time.Second)
+			fmt.Printf("⏳ Retry %d/%d...\n", attempt-1, maxRetries)
+			time.Sleep(retryDelay)
 		}
 
-		msg, err := generate(baseURL, apiKey, model, sysPrompt, userMsg)
-		if err == nil && msg != "" {
+		// Build the prompt for the current budget: the stat and the diff compete
+		// for the same window, and the instruction text is never negotiable.
+		stat, diff := fitRequest(req, budget)
+		userMsg := buildUserPrompt(stat, diff)
+		msg, truncated, err := generate(req.baseURL, req.apiKey, req.model, sysPrompt, userMsg, outTokens)
+
+		switch {
+		case err == nil && msg != "" && !truncated:
 			return msg, nil
-		}
 
-		// Non-retryable errors
-		if err != nil {
-			// API key / auth errors - don't retry
-			if isAuthError(err) {
-				return "", err
+		case err != nil && isFatalError(err):
+			return "", err
+
+		case truncated:
+			// Keep whatever the model managed to emit, but keep trying for a
+			// complete message by making the next request cheaper on input and
+			// more generous on output.
+			if msg != "" && bestPartial == "" {
+				bestPartial = msg
 			}
+			lastErr = fmt.Errorf("%w: the model's context is too small for this change set (prompt ≈ %d tokens, %d files)",
+				errTruncated, estimateTokens(userMsg), len(splitDiffFiles(diff)))
+			budget, outTokens = shrinkBudgets(budget, outTokens)
+
+		case err != nil:
 			lastErr = err
-		} else {
-			// Empty message
-			lastErr = fmt.Errorf("empty response from model (attempt %d/%d)", attempt, maxRetries)
+
+		default:
+			lastErr = fmt.Errorf("empty response from model (attempt %d/%d)", attempt, maxRetries+1)
 		}
 	}
 
+	if bestPartial != "" {
+		fmt.Println("⚠ The model hit its output limit; the message below may be cut off.")
+		fmt.Println("  Try a bigger model, or lower [gcm] max_input_tokens / raise max_output_tokens.")
+		return bestPartial, nil
+	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("unknown error after %d attempts", maxRetries)
+		lastErr = fmt.Errorf("unknown error after %d attempts", maxRetries+1)
 	}
 	return "", lastErr
+}
+
+// fitRequest splits a token budget between the stat overview and the diff,
+// leaving room for the system prompt and the instructions around them.
+func fitRequest(req genRequest, budget int) (stat, diff string) {
+	stat = fitStat(req.stat, budget)
+	remaining := budget - estimateTokens(buildUserPrompt(stat, "")) - promptOverheadTokens
+
+	// Never squeeze the diff below a third of the budget (capped by the usual
+	// floor): a prompt made only of file names tells the model nothing.
+	diffShare := budget / 3
+	if diffShare > minInputTokens {
+		diffShare = minInputTokens
+	}
+	if remaining < diffShare {
+		remaining = diffShare
+	}
+	return stat, fitDiff(req.diff, remaining)
+}
+
+// shrinkBudgets makes the next attempt cheaper on input and, once the diff is
+// as small as it can usefully get, more generous on output - the only
+// combination that resolves finish_reason "length".
+func shrinkBudgets(input, output int) (int, int) {
+	if input > minInputTokens {
+		input = input * 2 / 3
+		if input < minInputTokens {
+			input = minInputTokens
+		}
+		return input, output
+	}
+	if output < 4096 {
+		output *= 2
+	}
+	return input, output
+}
+
+// isFatalError returns true for errors that retrying cannot fix.
+func isFatalError(err error) bool {
+	return isAuthError(err) || errors.Is(err, errContentFiltered)
 }
 
 // isAuthError returns true if the error looks like an API key problem.
@@ -733,26 +1089,31 @@ func isAuthError(err error) bool {
 }
 
 // generate posts the diff to an OpenAI-compatible chat completions endpoint.
-func generate(baseURL, apiKey, model, sysPrompt, userMsg string) (string, error) {
+// The returned bool reports whether the model ran out of output budget
+// (finish_reason "length"), which can happen with empty or partial content.
+func generate(baseURL, apiKey, model, sysPrompt, userMsg string, maxTokens int) (string, bool, error) {
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxOutputTokens
+	}
 	payload := chatRequest{
 		Model: model,
 		Messages: []chatMessage{
 			{Role: "system", Content: sysPrompt},
 			{Role: "user", Content: userMsg},
 		},
-		MaxTokens:   300,
+		MaxTokens:   maxTokens,
 		Temperature: 0.3,
 	}
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("failed to encode request: %w", err)
+		return "", false, fmt.Errorf("failed to encode request: %w", err)
 	}
 
 	endpoint := strings.TrimSuffix(baseURL, "/") + "/chat/completions"
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("failed to build request: %w", err)
+		return "", false, fmt.Errorf("failed to build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -760,42 +1121,41 @@ func generate(baseURL, apiKey, model, sysPrompt, userMsg string) (string, error)
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("failed to call %s: %w", endpoint, err)
+		return "", false, fmt.Errorf("failed to call %s: %w", endpoint, err)
 	}
 	defer resp.Body.Close()
 
 	var parsed chatResponse
 	raw, err := readAll(resp)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return "", fmt.Errorf("failed to decode response (HTTP %d): %w: %s", resp.StatusCode, err, truncateForError(string(raw)))
+		return "", false, fmt.Errorf("failed to decode response (HTTP %d): %w: %s", resp.StatusCode, err, truncateForError(string(raw)))
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return "", fmt.Errorf("api error (HTTP %d): %s", resp.StatusCode, parsed.Error.Message)
+		return "", false, fmt.Errorf("api error (HTTP %d): %s", resp.StatusCode, parsed.Error.Message)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("api returned HTTP %d: %s", resp.StatusCode, truncateForError(string(raw)))
+		return "", false, fmt.Errorf("api returned HTTP %d: %s", resp.StatusCode, truncateForError(string(raw)))
 	}
 	if len(parsed.Choices) == 0 {
-		return "", fmt.Errorf("api returned no choices: %s", truncateForError(string(raw)))
+		return "", false, fmt.Errorf("api returned no choices: %s", truncateForError(string(raw)))
 	}
 
 	choice := parsed.Choices[0]
 	msg := strings.TrimSpace(choice.Message.Content)
 
-	// Detect content filtering or truncation
-	if msg == "" {
-		switch choice.FinishReason {
-		case "content_filter":
-			return "", fmt.Errorf("content filtered by provider (finish_reason: content_filter)")
-		case "length":
-			return "", fmt.Errorf("response truncated by token limit (finish_reason: length)")
-		}
+	// A truncated reply is reported for both the empty and the partial case:
+	// committing half a sentence is worse than being told the request failed.
+	switch choice.FinishReason {
+	case "content_filter":
+		return "", false, errContentFiltered
+	case "length":
+		return msg, true, nil
 	}
 
-	return msg, nil
+	return msg, false, nil
 }
 
 func readAll(resp *http.Response) ([]byte, error) {
@@ -850,6 +1210,8 @@ func missingKeyMessage() string {
 	b.WriteString("base_url = https://api.openai.com/v1\n")
 	b.WriteString("model = gpt-4o-mini\n\n")
 	b.WriteString("⚙ base_url and model are optional; they default to the values above.\n")
+	b.WriteString(fmt.Sprintf("⚙ max_input_tokens (%d) / max_output_tokens (%d) are optional tuning knobs.\n",
+		defaultMaxInputTokens, defaultMaxOutputTokens))
 	return b.String()
 }
 
@@ -915,6 +1277,8 @@ func (g *Gcm) printHelp() {
 	color.Println("  <green>-a</>     Use all changes vs HEAD (git diff HEAD)")
 	color.Println("  <green>-C</>     <path>  Run as if git was started in <path> (default: cwd)")
 	color.Println("  <green>-lang</>   Message language: en, zh, or custom text (default: en)")
+	color.Println("  <green>-maxdiff</> <n> Diff budget sent to the model, in tokens (default: %d)", defaultMaxInputTokens)
+	color.Println("  <green>-maxtok</>  <n> Output budget for the message, in tokens (default: %d)", defaultMaxOutputTokens)
 	color.Println("  <green>-en</>    Generate in English (one-shot, does not save config)")
 	color.Println("  <green>-zh</>    Generate in Chinese (one-shot, does not save config)")
 	color.Println()
@@ -922,6 +1286,7 @@ func (g *Gcm) printHelp() {
 	color.Println()
 	color.Println("<gray>Short command: gc</>")
 	color.Println("<gray>Interactive menu (non-pipe): 1) Copy  2) Commit  3) Commit+Push  4) Nothing</>")
-	color.Printf("<gray>Diffs > %d chars are condensed per-file to preserve structure. Config in ~/.v_tools/settings.ini [gcm].</>\n", maxDiffChars)
+	color.Printf("<gray>Large diffs are condensed to ≈%d input tokens: lock files and bundles are skipped, context lines dropped first.</>\n", defaultMaxInputTokens)
+	color.Println("<gray>A truncated reply is retried with a smaller diff; tune with -maxdiff/-maxtok or [gcm] max_input_tokens/max_output_tokens.</>")
 	color.Println("<gray>--------------------------------------------------</>")
 }
