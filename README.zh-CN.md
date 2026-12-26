@@ -95,6 +95,7 @@ brew update && brew upgrade v
 | [`save2file`](docs/zh/save2file.md) | `s2f` | 把剪贴板/管道/参数文本保存为带时间戳的文件并定位到文件 |
 | [`qr`](docs/zh/qr.md) | `qrcode` | 终端二维码、终端内图片、PNG 预览与导出 |
 | [`awake`](docs/zh/awake.md) | — | 阻止系统休眠，附带全屏状态显示 |
+| [`shutdown`](docs/zh/shutdown.md) | — | 定时关机或重启，支持前台/后台倒计时与取消 |
 | [`vc`](docs/zh/vc.md) | — | 通过频道在 CLI 和浏览器之间实时共享文本 |
 
 ### 日常小工具
@@ -167,6 +168,7 @@ v/
 │   ├── save/               # 文本保存为文件
 │   ├── qr/                 # 二维码生成
 │   ├── awake/              # 阻止休眠
+│   ├── shutdown/           # 定时关机 / 重启
 │   ├── tt/                 # 时间戳转换
 │   ├── genpwd/             # 密码生成
 │   ├── calc/               # 表达式计算器

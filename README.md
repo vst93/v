@@ -98,6 +98,7 @@ Every command has its own page with examples, options, and key bindings.
 | [`save2file`](docs/en/save2file.md) | `s2f` | Save clipboard/pipe/argument text to a timestamped file and reveal it |
 | [`qr`](docs/en/qr.md) | `qrcode` | QR codes in the terminal, inline terminal images, PNG preview and export |
 | [`awake`](docs/en/awake.md) | — | Keep the system awake, with a calm full-screen status display |
+| [`shutdown`](docs/en/shutdown.md) | — | Schedule a shutdown or restart after a countdown, foreground or background |
 | [`vc`](docs/en/vc.md) | — | Share text in real time between CLI and browser through a channel |
 
 ### Everyday utilities
@@ -171,6 +172,7 @@ v/
 │   ├── save/               # Save text to a file
 │   ├── qr/                 # QR code generator
 │   ├── awake/              # Keep-awake helper
+│   ├── shutdown/           # Scheduled shutdown / restart
 │   ├── tt/                 # Timestamp converter
 │   ├── genpwd/             # Password generator
 │   ├── calc/               # Expression calculator

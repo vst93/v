@@ -14,6 +14,7 @@ import (
 	plugin_pwd "v/plugin/pwd"
 	plugin_qr "v/plugin/qr"
 	plugin_save "v/plugin/save"
+	plugin_shutdown "v/plugin/shutdown"
 	plugin_translate "v/plugin/translate"
 	plugin_tt "v/plugin/tt"
 	plugin_vc "v/plugin/vc"
@@ -84,6 +85,7 @@ func (p Plugin) List() []PluginTemplate {
 		&(plugin_awake.Awake{}),
 		&(plugin_calc.Calc{}),
 		&(plugin_lcwpm.LCWPM{}),
+		&(plugin_shutdown.Shutdown{}),
 	}
 	for _, v := range list {
 		v.Init()
